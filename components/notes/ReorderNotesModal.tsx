@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { Modal, Button, Card, Typography, Space, message } from "antd";
-import { DndProvider, useDrag, useDrop } from "react-dnd/dist/index.js";
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import { Modal, Button, Card, Typography } from "antd";
+import { DndProvider, useDrag, useDragLayer, useDrop } from "react-dnd/dist/index.js";
 import { HTML5Backend } from "react-dnd-html5-backend";
 import { DragOutlined, SaveOutlined, CloseOutlined } from "@ant-design/icons";
 import { Work_Sans } from "next/font/google";
@@ -10,7 +10,86 @@ import { Note } from "@/service/api/notes.api";
 
 const worksans = Work_Sans({ weight: ["400", "500", "600", "700"] });
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
+
+const SCROLL_THRESHOLD = 80;
+const MIN_SCROLL_SPEED = 4;
+const MAX_SCROLL_SPEED = 24;
+const OUTSIDE_SCROLL_SPEED = 32;
+
+const DragAutoScroller: React.FC<{
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}> = ({ containerRef }) => {
+  const isDragging = useDragLayer((monitor) => monitor.isDragging());
+  const pointerYRef = useRef<number | null>(null);
+  const rafIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isDragging) {
+      pointerYRef.current = null;
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      return;
+    }
+
+    const handleDragOver = (e: DragEvent) => {
+      // Ignore synthetic (0, 0) coordinates fired by some browsers on drag end/drop
+      if (e.clientY > 0 || e.clientX > 0) {
+        pointerYRef.current = e.clientY;
+      }
+    };
+
+    const scrollStep = () => {
+      const container = containerRef.current;
+      const pointerY = pointerYRef.current;
+
+      if (container && pointerY !== null) {
+        const rect = container.getBoundingClientRect();
+        const distanceFromTop = pointerY - rect.top;
+        const distanceFromBottom = rect.bottom - pointerY;
+
+        if (distanceFromTop < SCROLL_THRESHOLD) {
+          const speed =
+            distanceFromTop <= 0
+              ? OUTSIDE_SCROLL_SPEED
+              : Math.round(
+                  MIN_SCROLL_SPEED +
+                    (1 - distanceFromTop / SCROLL_THRESHOLD) *
+                      (MAX_SCROLL_SPEED - MIN_SCROLL_SPEED)
+                );
+          container.scrollTop -= speed;
+        } else if (distanceFromBottom < SCROLL_THRESHOLD) {
+          const speed =
+            distanceFromBottom <= 0
+              ? OUTSIDE_SCROLL_SPEED
+              : Math.round(
+                  MIN_SCROLL_SPEED +
+                    (1 - distanceFromBottom / SCROLL_THRESHOLD) *
+                      (MAX_SCROLL_SPEED - MIN_SCROLL_SPEED)
+                );
+          container.scrollTop += speed;
+        }
+      }
+
+      rafIdRef.current = requestAnimationFrame(scrollStep);
+    };
+
+    window.addEventListener("dragover", handleDragOver, { passive: true });
+    rafIdRef.current = requestAnimationFrame(scrollStep);
+
+    return () => {
+      window.removeEventListener("dragover", handleDragOver);
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, [isDragging, containerRef]);
+
+  return null;
+};
 
 interface ReorderNotesModalProps {
   visible: boolean;
@@ -25,16 +104,16 @@ interface ReorderNotesModalProps {
 interface DraggableNoteCardProps {
   note: Note;
   index: number;
-  moveNote: (dragIndex: number, hoverIndex: number) => void;
+  moveNote: (dragId: string, hoverIndex: number) => void;
 }
 
 const DraggableNoteCard: React.FC<DraggableNoteCardProps> = ({ note, index, moveNote }) => {
-  const ref = React.useRef<HTMLDivElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
 
   const [{ isDragging }, dragRef] = useDrag({
     type: 'note-card',
-    item: { type: 'note-card', id: note.document_id, index },
-    collect: (monitor: any) => ({
+    item: () => ({ type: 'note-card', id: note.document_id, index }),
+    collect: (monitor) => ({
       isDragging: monitor.isDragging(),
     }),
   });
@@ -53,22 +132,22 @@ const DraggableNoteCard: React.FC<DraggableNoteCardProps> = ({ note, index, move
         return;
       }
 
+      // Determine mouse position
+      const clientOffset = monitor.getClientOffset();
+      if (!clientOffset) {
+        return;
+      }
+
       // Determine rectangle on screen
       const hoverBoundingRect = ref.current.getBoundingClientRect();
 
       // Get vertical middle
       const hoverMiddleY = (hoverBoundingRect.bottom - hoverBoundingRect.top) / 2;
 
-      // Determine mouse position
-      const clientOffset = monitor.getClientOffset();
-
       // Get pixels to the top
-      const hoverClientY = (clientOffset as any).y - hoverBoundingRect.top;
+      const hoverClientY = clientOffset.y - hoverBoundingRect.top;
 
       // Only perform the move when the mouse has crossed half of the items height
-      // When dragging downwards, only move when the cursor is below 50%
-      // When dragging upwards, only move when the cursor is above 50%
-
       // Dragging downwards
       if (dragIndex < hoverIndex && hoverClientY < hoverMiddleY) {
         return;
@@ -80,12 +159,9 @@ const DraggableNoteCard: React.FC<DraggableNoteCardProps> = ({ note, index, move
       }
 
       // Time to actually perform the action
-      moveNote(dragIndex, hoverIndex);
+      moveNote(item.id, hoverIndex);
 
-      // Note: we're mutating the monitor item here!
-      // Generally it's better to avoid mutations,
-      // but it's good here for the sake of performance
-      // to avoid expensive index searches.
+      // Mutate the monitor item index to avoid expensive index searches during hover
       item.index = hoverIndex;
     },
   });
@@ -96,25 +172,26 @@ const DraggableNoteCard: React.FC<DraggableNoteCardProps> = ({ note, index, move
     <div
       ref={ref}
       style={{
-        opacity: isDragging ? 0.5 : 1,
-        transform: isDragging ? 'scale(1.05)' : 'scale(1)',
-        transition: 'all 0.2s ease',
+        opacity: isDragging ? 0.4 : 1,
+        userSelect: 'none',
       }}
     >
       <Card
         size="small"
         style={{
           cursor: 'move',
-          border: '1px solid #d9d9d9',
+          border: isDragging ? '1px dashed #1890ff' : '1px solid #d9d9d9',
           borderRadius: '8px',
           marginBottom: '8px',
-          backgroundColor: '#fafafa',
+          backgroundColor: isDragging ? '#e6f4ff' : '#fafafa',
         }}
-        bodyStyle={{
-          padding: '12px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '12px',
+        styles={{
+          body: {
+            padding: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+          },
         }}
       >
         <div style={{ flex: 1 }}>
@@ -141,20 +218,34 @@ const ReorderNotesModal: React.FC<ReorderNotesModalProps> = ({
   topicName,
 }) => {
   const [reorderedNotes, setReorderedNotes] = useState<Note[]>([]);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (visible && notes) {
       setReorderedNotes([...notes]);
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = 0;
+      }
     }
   }, [visible, notes]);
 
-  const moveNote = (dragIndex: number, hoverIndex: number) => {
-    const dragItem = reorderedNotes[dragIndex];
-    const newItems = [...reorderedNotes];
-    newItems.splice(dragIndex, 1);
-    newItems.splice(hoverIndex, 0, dragItem);
-    setReorderedNotes(newItems);
-  };
+  const moveNote = useCallback((dragId: string, hoverIndex: number) => {
+    setReorderedNotes((prevNotes) => {
+      const dragIndex = prevNotes.findIndex((n) => n.document_id === dragId);
+      if (
+        dragIndex === -1 ||
+        dragIndex === hoverIndex ||
+        hoverIndex < 0 ||
+        hoverIndex >= prevNotes.length
+      ) {
+        return prevNotes;
+      }
+      const newItems = [...prevNotes];
+      const [dragItem] = newItems.splice(dragIndex, 1);
+      newItems.splice(hoverIndex, 0, dragItem);
+      return newItems;
+    });
+  }, []);
 
   const handleSave = () => {
     if (reorderedNotes.length > 0) {
@@ -184,52 +275,70 @@ const ReorderNotesModal: React.FC<ReorderNotesModalProps> = ({
       footer={null}
       width={600}
       centered={true}
-      bodyStyle={{
-        maxHeight: '70vh',
-        overflowY: 'auto',
-        padding: '20px',
+      styles={{
+        body: {
+          maxHeight: '75vh',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          padding: '20px',
+        },
       }}
       closeIcon={<CloseOutlined />}
     >
       <DndProvider backend={HTML5Backend}>
-        <div style={{ marginBottom: '16px' }}>
+        <DragAutoScroller containerRef={scrollContainerRef} />
+
+        <div style={{ marginBottom: '12px', flexShrink: 0 }}>
           <Text type="secondary">
             Drag and drop the notes to reorder them. The order will be saved when you click "Save Order".
           </Text>
         </div>
 
-        {reorderedNotes.length === 0 ? (
-          <div style={{
-            textAlign: 'center',
-            padding: '40px',
-            color: '#999'
-          }}>
-            <Text>No notes available to reorder</Text>
-          </div>
-        ) : (
-          <div style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '4px'
-          }}>
-            {reorderedNotes.map((note, index) => (
-              <DraggableNoteCard
-                key={note.document_id}
-                note={note}
-                index={index}
-                moveNote={moveNote}
-              />
-            ))}
-          </div>
-        )}
+        <div
+          ref={scrollContainerRef}
+          style={{
+            flex: '1 1 auto',
+            minHeight: 0,
+            overflowY: 'auto',
+            overflowX: 'hidden',
+            paddingRight: '8px',
+          }}
+        >
+          {reorderedNotes.length === 0 ? (
+            <div style={{
+              textAlign: 'center',
+              padding: '40px',
+              color: '#999'
+            }}>
+              <Text>No notes available to reorder</Text>
+            </div>
+          ) : (
+            <div style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '4px'
+            }}>
+              {reorderedNotes.map((note, index) => (
+                <DraggableNoteCard
+                  key={note.document_id}
+                  note={note}
+                  index={index}
+                  moveNote={moveNote}
+                />
+              ))}
+            </div>
+          )}
+        </div>
 
         <div style={{
           display: 'flex',
           justifyContent: 'flex-end',
           gap: '12px',
-          marginTop: '24px',
+          marginTop: '16px',
           paddingTop: '16px',
-          borderTop: '1px solid #f0f0f0'
+          borderTop: '1px solid #f0f0f0',
+          flexShrink: 0,
         }}>
           <Button
             onClick={onCancel}
